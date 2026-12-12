@@ -43,9 +43,12 @@ async function arrivals(stopIds) {
   const pos = {};
   for (const e of veh.entity) {
     const v = e.vehicle;
-    if (v && v.trip && v.trip.tripId && v.position) pos[v.trip.tripId] = v.position;
+    if (v && v.position) {
+      if (v.vehicle && v.vehicle.id) pos['v' + v.vehicle.id] = v.position;
+      if (v.trip && v.trip.tripId) pos['t' + v.trip.tripId] = v.position;
+    }
   }
-  const now = Date.now() / 1000, out = [];
+  const now = Date.now() / 1000, out = [], seen = new Set();
   for (const e of trips.entity) {
     const tu = e.tripUpdate;
     if (!tu || !tu.stopTimeUpdate) continue;
@@ -53,13 +56,21 @@ async function arrivals(stopIds) {
       if (!stopIds.includes(st.stopId)) return;
       const t = num(st.arrival && st.arrival.time) ?? num(st.departure && st.departure.time);
       if (!t || t < now - 30) return;
-      const stop = stopById[st.stopId], p = pos[tu.trip.tripId];
+      const key = tu.trip.tripId + '|' + st.stopId;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const stop = stopById[st.stopId];
+      const p = pos['v' + (tu.vehicle && tu.vehicle.id)] || pos['t' + tu.trip.tripId];
+      const mins = Math.max(0, Math.round((t - now) / 60));
+      let meters = p && stop ? Math.round(dist(p.latitude, p.longitude, stop.lat, stop.lon)) : null;
+      // sanity check: a bus can't be 18 km away if it arrives in 1 minute
+      if (meters != null && meters > (mins + 2) * 1000) meters = null;
       out.push({
         stopId: st.stopId,
         route: tu.trip.routeId,
-        mins: Math.max(0, Math.round((t - now) / 60)),
+        mins,
         stopsAway: i, // stops this bus makes before yours (0 = your stop is its next one)
-        meters: p && stop ? Math.round(dist(p.latitude, p.longitude, stop.lat, stop.lon)) : null,
+        meters,
       });
     });
   }
