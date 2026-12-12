@@ -41,8 +41,21 @@ async function feed(url) {
 }
 
 // Live arrivals at the given stops, soonest first.
-async function arrivals(stopIds) {
+async function arrivals(stopIds, route, near) {
   const [trips, veh] = await Promise.all([feed(TRIPS), feed(VEHICLES)]);
+  const wantRoute = r => !route || r === route || routeName(r) === route;
+  if (near) {
+    // nearest stops (to the user) that this route is about to serve
+    const served = new Set();
+    for (const e of trips.entity) {
+      const tu = e.tripUpdate;
+      if (!tu || !tu.stopTimeUpdate || !wantRoute(tu.trip.routeId)) continue;
+      for (const st of tu.stopTimeUpdate) served.add(st.stopId);
+    }
+    stopIds = [...served].map(id => stopById[id]).filter(Boolean)
+      .map(s => ({ id: s.id, d: dist(near.lat, near.lon, s.lat, s.lon) }))
+      .sort((a, b) => a.d - b.d).slice(0, near.n).map(s => s.id);
+  }
   const pos = {};
   for (const e of veh.entity) {
     const v = e.vehicle;
@@ -54,7 +67,7 @@ async function arrivals(stopIds) {
   const now = Date.now() / 1000, out = [], seen = new Set();
   for (const e of trips.entity) {
     const tu = e.tripUpdate;
-    if (!tu || !tu.stopTimeUpdate) continue;
+    if (!tu || !tu.stopTimeUpdate || !wantRoute(tu.trip.routeId)) continue;
     tu.stopTimeUpdate.forEach((st, i) => {
       if (!stopIds.includes(st.stopId)) return;
       const t = num(st.arrival && st.arrival.time) ?? num(st.departure && st.departure.time);
@@ -77,7 +90,9 @@ async function arrivals(stopIds) {
       });
     });
   }
-  return out.sort((a, b) => a.mins - b.mins);
+  out.sort((a, b) => a.mins - b.mins);
+  out.stops = stopIds;
+  return out;
 }
 
 const dm = m => (m == null ? '' : m >= 1000 ? ` · ${(m / 1000).toFixed(1)} km` : ` · ${m} m`);
@@ -88,29 +103,28 @@ const push = (env, body) =>
 
 const getW = async env => JSON.parse((await env.KV.get('watches')) || '[]');
 
-// Runs every minute (cron). Checks saved rules and pushes a notification when one is met.
+// Runs from cron. Checks saved rules and pushes a notification when one is met.
 async function check(env) {
-  const ws = await getW(env);
+  const all = await getW(env);
+  if (!all.length) return;
+  const now = Date.now();
+  const ws = all.filter(w => now <= w.expires); // drop expired rules
+  if (ws.length !== all.length) await env.KV.put('watches', JSON.stringify(ws));
   if (!ws.length) return;
-  const now = Date.now(), keep = [];
-  const ids = [...new Set(ws.filter(w => w.stopId).map(w => w.stopId))];
-  const arr = ids.length ? await arrivals(ids) : [];
+
+  let arr;
+  try { arr = await arrivals([...new Set(ws.map(w => w.stopId))]); }
+  catch (e) { console.log('bus data error: ' + e); return; }
+  const fired = [];
   for (const w of ws) {
-    if (now > w.expires) continue;
-    let msg = null;
-    if (w.type === 'timer') {
-      if (now >= w.fireAt) msg = `Timer done (${w.value} min)`;
-    } else {
-      const hit = arr.find(a =>
-        a.stopId === w.stopId && (!w.route || a.route === w.route) &&
-        (w.type === 'minutes' ? a.mins <= w.value
-          : w.type === 'meters' ? a.meters != null && a.meters <= w.value
-          : a.stopsAway <= w.value));
-      if (hit) msg = `${w.name} — ${fmt(hit)}`;
-    }
-    if (msg) await push(env, msg); else keep.push(w);
+    const hit = arr.find(a =>
+      a.stopId === w.stopId && (!w.route || a.route === w.route) &&
+      (w.type === 'minutes' ? a.mins <= w.value
+        : w.type === 'meters' ? a.meters != null && a.meters <= w.value
+        : a.stopsAway <= w.value));
+    if (hit) { await push(env, `${w.name} — ${fmt(hit)}`); fired.push(w); }
   }
-  if (keep.length !== ws.length) await env.KV.put('watches', JSON.stringify(keep));
+  if (fired.length) await env.KV.put('watches', JSON.stringify(ws.filter(w => !fired.includes(w))));
 }
 
 export default {
@@ -135,6 +149,17 @@ export default {
       return text(lines.join('\n') || 'no matching trips');
     }
 
+    if (u.pathname === '/now' && q.get('route')) {
+      const route = q.get('route');
+      const arr = await arrivals(null, route, { lat, lon, n: 4 });
+      if (!arr.stops.length) return text(`No live ${route} buses found right now`);
+      return text(arr.stops.map(id => {
+        const s = stopById[id], mine = arr.filter(a => a.stopId === id).slice(0, 3);
+        return `${s.name} (${Math.round(dist(lat, lon, s.lat, s.lon))} m from you)\n` +
+          (mine.length ? mine.map(fmt).join('\n') : 'no live arrivals');
+      }).join('\n\n'));
+    }
+
     if (u.pathname === '/now') {
       const near = nearest(lat, lon, 3);
       const arr = await arrivals(near.map(s => s.id));
@@ -145,27 +170,30 @@ export default {
     }
 
     if (u.pathname === '/watch') {
-      const type = q.get('type'), value = parseFloat(q.get('value')), route = q.get('route') || null;
-      if (!['minutes', 'meters', 'stops', 'timer'].includes(type) || !value) return text('bad request');
-      const w = { type, value, route, expires: Date.now() + 3 * 3600e3 };
-      let desc;
-      if (type === 'timer') {
-        w.fireAt = Date.now() + value * 60e3;
-        desc = `OK: alert in ${value} min`;
-      } else {
-        if (isNaN(lat) || isNaN(lon)) return text('need lat and lon');
-        const s = nearest(lat, lon, 1)[0];
-        w.stopId = s.id; w.name = s.name;
-        desc = `OK: watching ${s.name}${route ? ' route ' + route : ''}, alert at ${value} ${type === 'minutes' ? 'min' : type === 'meters' ? 'm' : 'stops'}`;
+      let type = q.get('type'), value = parseFloat(q.get('value')), route = q.get('route') || null;
+      if (!['minutes', 'meters', 'km', 'stops'].includes(type) || !value) return text('bad request');
+      const label = type === 'minutes' ? value + ' min' : type === 'meters' ? value + ' m' : type === 'km' ? value + ' km' : value + ' stops';
+      if (type === 'km') { type = 'meters'; value = value * 1000; } // stored as meters
+      if (isNaN(lat) || isNaN(lon)) return text('need lat and lon');
+      let s = nearest(lat, lon, 1)[0];
+      if (route) { // watch the nearest stop that this route actually serves
+        const r = await arrivals(null, route, { lat, lon, n: 1 });
+        if (r.stops[0]) s = stopById[r.stops[0]];
       }
+      const w = { type, value, route, stopId: s.id, name: s.name, expires: Date.now() + 3 * 3600e3 };
       const ws = await getW(env); ws.push(w);
       await env.KV.put('watches', JSON.stringify(ws));
-      return text(desc);
+      return text(`OK: watching ${s.name}${route ? ' route ' + route : ''}, alert at ${label}`);
     }
 
     if (u.pathname === '/clear') { await env.KV.put('watches', '[]'); return text('cleared'); }
     return text('use /now, /watch, /clear, /test');
   },
 
-  async scheduled(_event, env) { await check(env); },
+  // Cron can't run more often than once a minute, so check twice per run, 30 s apart.
+  async scheduled(_event, env) {
+    await check(env);
+    await new Promise(r => setTimeout(r, 30000));
+    await check(env);
+  },
 };
