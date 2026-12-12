@@ -129,7 +129,7 @@ export default {
         if (!tu || !tu.stopTimeUpdate || !tu.stopTimeUpdate.length) continue;
         if (want && tu.trip.routeId !== want && routeName(tu.trip.routeId) !== want) continue;
         const st = tu.stopTimeUpdate[0], a = stopById[st.stopId], b = stopByCode[st.stopId];
-        lines.push(`feed route_id=${tu.trip.routeId} (public ${routeName(tu.trip.routeId)}), next stop_id=${st.stopId}\n  as stop_id: ${a ? a.name : 'none'}\n  as stop_code: ${b ? b.name : 'none'}`);
+        lines.push(`feed route_id=${tu.trip.routeId} (public ${routeName(tu.trip.routeId)}), next stop_id=${st.stopId}, ${tu.stopTimeUpdate.length} stops listed\n  as stop_id: ${a ? a.name : 'none'}\n  as stop_code: ${b ? b.name : 'none'}`);
         if (lines.length >= 6) break;
       }
       return text(lines.join('\n') || 'no matching trips');
