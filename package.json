@@ -1,0 +1,8 @@
+{
+  "name": "ttc-bus",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "gtfs-realtime-bindings": "latest"
+  }
+}
