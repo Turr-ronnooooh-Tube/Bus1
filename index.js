@@ -1,5 +1,6 @@
 import GtfsRT from 'gtfs-realtime-bindings';
 import stops from './stops.json';
+import routes from './routes.json';
 
 // TTC real-time feeds. If these ever fail, try the alternates:
 //   https://gtfsrt.ttc.ca/trips/update?format=binary
@@ -8,6 +9,8 @@ const TRIPS = 'https://bustime.ttc.ca/gtfsrt/trips';
 const VEHICLES = 'https://bustime.ttc.ca/gtfsrt/vehicles';
 
 const stopById = Object.fromEntries(stops.map(s => [s.id, s]));
+const stopByCode = Object.fromEntries(stops.filter(s => s.code).map(s => [s.code, s]));
+const routeName = id => routes[id] || id;
 const text = s => new Response(s, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
 const num = v => (v == null ? null : typeof v === 'number' ? v : v.toNumber ? v.toNumber() : Number(v));
 const rad = d => (d * Math.PI) / 180;
@@ -67,7 +70,7 @@ async function arrivals(stopIds) {
       if (meters != null && meters > (mins + 2) * 1000) meters = null;
       out.push({
         stopId: st.stopId,
-        route: tu.trip.routeId,
+        route: routeName(tu.trip.routeId),
         mins,
         stopsAway: i, // stops this bus makes before yours (0 = your stop is its next one)
         meters,
@@ -117,6 +120,20 @@ export default {
     const lat = parseFloat(q.get('lat')), lon = parseFloat(q.get('lon'));
 
     if (u.pathname === '/test') { await push(env, 'Test from your bus worker'); return text('sent'); }
+
+    if (u.pathname === '/debug') {
+      // Shows what IDs the live feed uses and what our stop list calls them.
+      const want = q.get('route'), trips = await feed(TRIPS), lines = [];
+      for (const e of trips.entity) {
+        const tu = e.tripUpdate;
+        if (!tu || !tu.stopTimeUpdate || !tu.stopTimeUpdate.length) continue;
+        if (want && tu.trip.routeId !== want && routeName(tu.trip.routeId) !== want) continue;
+        const st = tu.stopTimeUpdate[0], a = stopById[st.stopId], b = stopByCode[st.stopId];
+        lines.push(`feed route_id=${tu.trip.routeId} (public ${routeName(tu.trip.routeId)}), next stop_id=${st.stopId}\n  as stop_id: ${a ? a.name : 'none'}\n  as stop_code: ${b ? b.name : 'none'}`);
+        if (lines.length >= 6) break;
+      }
+      return text(lines.join('\n') || 'no matching trips');
+    }
 
     if (u.pathname === '/now') {
       const near = nearest(lat, lon, 3);
