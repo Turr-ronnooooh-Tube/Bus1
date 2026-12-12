@@ -8,4 +8,4 @@ crons = ["* * * * *"]
 
 [[kv_namespaces]]
 binding = "KV"
-id = "Namespace1"
+id = "545157a2e9cf4b339f7198a532611fd6"
